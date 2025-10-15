@@ -1,0 +1,310 @@
+{
+  "name": "Invoice OCR API (iOS)",
+  "type": "n8n-workflow",
+  "versionId": "4ff2b5c8-4c4e-4e83-9c3b-7bfbce0c1d3f",
+  "nodes": [
+    {
+      "id": "c8f649b8-98f7-4f70-9ad9-31fb46ef3a0c",
+      "name": "Webhook (Invoice OCR)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "invoice-ocr",
+        "responseMode": "responseNode",
+        "options": {
+          "disableResponseOnError": true
+        }
+      },
+      "webhookId": "f6e24c5f-02a3-4d17-b0f3-65a1f8989873"
+    },
+    {
+      "id": "2a74f9ad-5b7a-4ff0-8a5e-798edc2cc74d",
+      "name": "Normalize Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const results = [];\n\nfor (const item of $input.all()) {\n  const body = item.json.body ?? {};\n  const raw = body.image_base64 ?? body.imageBase64 ?? null;\n\n  if (!raw || typeof raw !== 'string') {\n    results.push({\n      json: {\n        success: false,\n        statusCode: 400,\n        message: 'Request body must include image_base64',\n        code: 'INVALID_INPUT'\n      }\n    });\n    continue;\n  }\n\n  let cleanedBase64 = raw.trim();\n  let mimeType = body.mime_type ?? body.mimeType ?? 'image/jpeg';\n\n  if (cleanedBase64.startsWith('data:')) {\n    const commaIndex = cleanedBase64.indexOf(',');\n    if (commaIndex !== -1) {\n      const header = cleanedBase64.slice(0, commaIndex);\n      const match = header.match(/data:(.*?);base64/);\n      if (match && match[1]) {\n        mimeType = match[1];\n      }\n      cleanedBase64 = cleanedBase64.slice(commaIndex + 1);\n    }\n  }\n\n  cleanedBase64 = cleanedBase64.replace(/[\\r\\n\\s]/g, '');\n\n  if (!/^[A-Za-z0-9+/=]+$/.test(cleanedBase64)) {\n    results.push({\n      json: {\n        success: false,\n        statusCode: 400,\n        message: 'image_base64 is not a valid base64 payload',\n        code: 'INVALID_BASE64'\n      }\n    });\n    continue;\n  }\n\n  results.push({\n    json: {\n      success: true,\n      imageBase64: cleanedBase64,\n      mimeType,\n      filename: body.filename ?? ('invoice_' + Date.now() + '.jpg'),\n      clientMetadata: body.metadata ?? null,\n      requestedAt: new Date().toISOString()\n    }\n  });\n}\n\nreturn results;"
+      }
+    },
+    {
+      "id": "ef1fa2a1-8ee6-4f0e-9970-75a12eb1ffa6",
+      "name": "Valid Request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -240,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "valid-check",
+              "leftValue": "={{ $json.success }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "isTrue"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "1c37dfe9-45f3-4bdd-86ab-08b67b52c8f8",
+      "name": "Prepare Gemini Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const outputs = [];\n\nfor (const item of $input.all()) {\n  const imageBase64 = item.json.imageBase64;\n  const mimeType = item.json.mimeType;\n  const filename = item.json.filename;\n  const requestedAt = item.json.requestedAt;\n  const clientMetadata = item.json.clientMetadata ?? null;\n\n  if (!imageBase64) {\n    outputs.push({\n      json: {\n        success: false,\n        statusCode: 400,\n        message: 'Missing normalized image data',\n        code: 'INVALID_INPUT'\n      }\n    });\n    continue;\n  }\n\n  const promptLines = [\n    '你是一款专业的增值税发票识别系统。',\n    '请从接收到的图片中提取发票关键信息，并严格使用 JSON 输出。',\n    '',\n    '字段要求：',\n    '{',\n    '  \"invoice_code\": \"\"',\n    '  \"invoice_number\": \"\"',\n    '  \"invoice_date\": \"YYYY-MM-DD\"',\n    '  \"purchaser_name\": \"\"',\n    '  \"purchaser_tax_number\": \"\"',\n    '  \"seller_name\": \"\"',\n    '  \"seller_tax_number\": \"\"',\n    '  \"total_amount\": \"数字格式，例如 1234.56\"',\n    '  \"tax_amount\": \"数字格式，例如 123.45\"',\n    '  \"amount_excl_tax\": \"数字格式，例如 1111.11\"',\n    '  \"check_code\": \"\"',\n    '  \"notes\": \"\"',\n    '}',\n    '',\n    '规则：',\n    '1. 只返回 JSON 字符串，不要附加任何说明文字。',\n    '2. 金额只保留数字和小数点，无法识别时返回空字符串。',\n    '3. 日期统一为 YYYY-MM-DD，无法识别时返回空字符串。',\n    '4. 如果某项无法识别，填入空字符串。',\n    '',\n    '现在开始识别：'\n  ];\n\n  const request = {\n    contents: [\n      {\n        role: 'user',\n        parts: [\n          {\n            text: promptLines.join('\\n')\n          },\n          {\n            inline_data: {\n              mime_type: mimeType,\n              data: imageBase64\n            }\n          }\n        ]\n      }\n    ],\n    generationConfig: {\n      temperature: 0,\n      topP: 0.1,\n      topK: 1,\n      maxOutputTokens: 2048,\n      candidateCount: 1,\n      responseMimeType: 'application/json'\n    },\n    safetySettings: [\n      {\n        category: 'HARM_CATEGORY_HARASSMENT',\n        threshold: 'BLOCK_NONE'\n      },\n      {\n        category: 'HARM_CATEGORY_HATE_SPEECH',\n        threshold: 'BLOCK_NONE'\n      },\n      {\n        category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',\n        threshold: 'BLOCK_NONE'\n      },\n      {\n        category: 'HARM_CATEGORY_DANGEROUS_CONTENT',\n        threshold: 'BLOCK_NONE'\n      }\n    ]\n  };\n\n  outputs.push({\n    json: {\n      request,\n      meta: {\n        filename,\n        mimeType,\n        requestedAt,\n        clientMetadata\n      }\n    }\n  });\n}\n\nreturn outputs;"
+      }
+    },
+    {
+      "id": "7fa5f9c4-5bd6-4f6a-8e78-3b49f3df93a8",
+      "name": "Gemini OCR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        -120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={{ $env[\"GEMINI_API_KEY\"] }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.request }}",
+        "options": {
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "0b3f3a6c-8d0b-42b6-86fa-1c6f5a9897ca",
+      "name": "Attach Meta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const responses = $input.all();\nconst metaItems = $items('Prepare Gemini Request', 0) ?? [];\n\nreturn responses.map((item, index) => {\n  const metaItem = metaItems[index] ?? {};\n  const payload = item.json ?? item.body ?? {};\n\n  return {\n    json: {\n      meta: metaItem.json?.meta ?? null,\n      request: metaItem.json?.request ?? null,\n      response: payload\n    }\n  };\n});"
+      }
+    },
+    {
+      "id": "8d76a2b3-4f9c-4aa2-88ad-8f62a2387a4f",
+      "name": "Parse Gemini Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const outputs = [];\n\nfor (const item of $input.all()) {\n  const meta = item.json.meta ?? {};\n  const response = item.json.response ?? item.json ?? {};\n\n  const completedAt = new Date();\n\n  try {\n    const rawText = extractCandidateText(response);\n    if (!rawText) {\n      throw new Error('Gemini 未返回识别结果');\n    }\n\n    const parsed = parseJsonFromText(rawText);\n    const fields = mapFields(parsed);\n\n    const criticalMissing = ['invoiceNumber', 'totalAmount'].filter((key) => !fields[key]);\n\n    const metadata = {\n      model: response.model ?? 'gemini-2.5-flash',\n      rawText: rawText.slice(0, 2000),\n      receivedAt: meta.requestedAt ?? null,\n      completedAt: completedAt.toISOString(),\n      durationMs: meta.requestedAt ? Math.max(0, completedAt.getTime() - Date.parse(meta.requestedAt)) : null,\n      filename: meta.filename ?? null,\n      mimeType: meta.mimeType ?? null,\n      clientMetadata: meta.clientMetadata ?? null,\n      dataQuality: criticalMissing.length === 0 ? 'complete' : 'needs_review',\n      missingFields: criticalMissing\n    };\n\n    outputs.push({\n      json: {\n        success: true,\n        data: fields,\n        metadata\n      }\n    });\n  } catch (error) {\n    outputs.push({\n      json: {\n        success: false,\n        statusCode: 502,\n        message: error.message || 'Failed to parse Gemini response',\n        code: 'GEMINI_PARSE_ERROR'\n      }\n    });\n  }\n}\n\nreturn outputs;\n\nfunction extractCandidateText(payload) {\n  if (!payload) {\n    return '';\n  }\n  if (Array.isArray(payload.candidates) && payload.candidates.length > 0) {\n    const parts = payload.candidates[0]?.content?.parts ?? [];\n    return parts\n      .map((part) => {\n        if (typeof part.text === 'string') {\n          return part.text;\n        }\n        return '';\n      })\n      .join('')\n      .trim();\n  }\n  if (typeof payload.text === 'string') {\n    return payload.text.trim();\n  }\n  if (typeof payload.output === 'string') {\n    return payload.output.trim();\n  }\n  return '';\n}\n\nfunction parseJsonFromText(text) {\n  if (!text) {\n    throw new Error('Gemini 返回内容为空');\n  }\n  try {\n    return JSON.parse(text);\n  } catch (error) {\n    const match = text.match(/\\{[\\s\\S]*\\}/);\n    if (match) {\n      return JSON.parse(match[0]);\n    }\n    throw new Error('Gemini 返回内容不是合法 JSON');\n  }\n}\n\nfunction cleanString(value) {\n  if (value === null || value === undefined) {\n    return '';\n  }\n  return String(value).replace(/[\\r\\n\\t]+/g, ' ').trim();\n}\n\nfunction normalizeAmount(value) {\n  if (value === null || value === undefined) {\n    return '';\n  }\n  const match = String(value).replace(/[^0-9.]/g, '').match(/\\d+(?:\\.\\d+)?/);\n  return match ? match[0] : '';\n}\n\nfunction normalizeDate(value) {\n  const str = cleanString(value);\n  if (!str) {\n    return '';\n  }\n  if (/^\\d{4}-\\d{2}-\\d{2}$/.test(str)) {\n    return str;\n  }\n  const match = str.match(/(\\d{4})[年\\/\\-.](\\d{1,2})[月\\/\\-.](\\d{1,2})/);\n  if (match) {\n    const year = match[1];\n    const month = match[2].padStart(2, '0');\n    const day = match[3].padStart(2, '0');\n    return `${year}-${month}-${day}`;\n  }\n  return '';\n}\n\nfunction mapFields(parsed) {\n  const get = (keys) => {\n    if (!Array.isArray(keys)) {\n      keys = [keys];\n    }\n    for (const key of keys) {\n      if (parsed && parsed[key] !== undefined && parsed[key] !== null) {\n        const value = cleanString(parsed[key]);\n        if (value) {\n          return value;\n        }\n      }\n    }\n    return '';\n  };\n\n  const getAmount = (keys) => {\n    if (!Array.isArray(keys)) {\n      keys = [keys];\n    }\n    for (const key of keys) {\n      if (parsed && parsed[key] !== undefined && parsed[key] !== null) {\n        const value = normalizeAmount(parsed[key]);\n        if (value) {\n          return value;\n        }\n      }\n    }\n    return '';\n  };\n\n  return {\n    invoiceCode: get(['invoice_code', '发票代码']),\n    invoiceNumber: get(['invoice_number', '发票号码']),\n    invoiceDate: normalizeDate(get(['invoice_date', '开票日期'])),\n    purchaserName: get(['purchaser_name', '购买方名称', '购买方抬头']),\n    purchaserTaxNumber: get(['purchaser_tax_number', '购买方税号']),\n    sellerName: get(['seller_name', '销售方名称']),\n    sellerTaxNumber: get(['seller_tax_number', '销售方税号']),\n    totalAmount: getAmount(['total_amount', '价税合计']),\n    taxAmount: getAmount(['tax_amount', '税额']),\n    amountExclTax: getAmount(['amount_excl_tax', '不含税金额']),\n    checkCode: get(['check_code', '校验码']),\n    notes: get(['notes', '备注'])\n  };\n}"
+      }
+    },
+    {
+      "id": "0f7db84a-7a7d-498c-9d2a-4c6d95c3bdb3",
+      "name": "Success?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "success-check",
+              "leftValue": "={{ $json.success }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "isTrue"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6f1c8ba2-7959-4f8e-8d1a-d944af0a5c3e",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"success\": true, \"data\": $json.data, \"metadata\": $json.metadata } }}"
+      }
+    },
+    {
+      "id": "5ae4c51d-2a4c-4fc3-b144-3f4e0e6b61fd",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        -120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": "={{ $json.statusCode !== undefined ? Number($json.statusCode) : 500 }}",
+        "responseBody": "={{ { \"success\": false, \"message\": $json.message ?? 'Invoice recognition failed', \"code\": $json.code ?? 'INVOICE_RECOGNITION_FAILED', \"details\": $json.details ?? null } }}"
+      }
+    }
+  ],
+  "connections": {
+    "Webhook (Invoice OCR)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Request": {
+      "main": [
+        [
+          {
+            "node": "Valid Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Request?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Gemini Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Gemini Request": {
+      "main": [
+        [
+          {
+            "node": "Gemini OCR",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini OCR": {
+      "main": [
+        [
+          {
+            "node": "Attach Meta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Meta": {
+      "main": [
+        [
+          {
+            "node": "Parse Gemini Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Gemini Response": {
+      "main": [
+        [
+          {
+            "node": "Success?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Success?": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
